@@ -15,7 +15,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install dependencies
         run: |
@@ -62,7 +62,7 @@ jobs:
           for d in AppDir/usr/plugins/wayland-*; do deps+=(--deploy-deps-only "$d"); done
           ./linuxdeploy-x86_64.AppImage --appdir AppDir "${deps[@]}" --output appimage
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: linux
           path: insv360-*.AppImage
@@ -73,7 +73,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -107,7 +107,7 @@ jobs:
           done
           zip -qr "$dist.zip" "$dist"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: windows
           path: insv360-*-windows-x86_64.zip
@@ -117,7 +117,7 @@ jobs:
     needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           merge-multiple: true
 
