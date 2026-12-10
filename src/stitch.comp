@@ -1,0 +1,691 @@
+#version 430
+// Dual fisheye (Insta360 .insv, Mei unified model) -> equirectangular, YUV in / YUV out.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D srcY0;
+layout(binding = 1) uniform sampler2D srcU0;   // U plane, or interleaved UV when nv12 == 1
+layout(binding = 2) uniform sampler2D srcV0;
+layout(binding = 3) uniform sampler2D srcY1;
+layout(binding = 4) uniform sampler2D srcU1;
+layout(binding = 5) uniform sampler2D srcV1;
+
+layout(OUT_FMT, binding = 0) uniform writeonly uimage2D outY;
+layout(OUT_FMT, binding = 1) uniform writeonly uimage2D outU;
+layout(OUT_FMT, binding = 2) uniform writeonly uimage2D outV;
+layout(rg32f, binding = 3) uniform writeonly image2D stripImg; // pass 2: seam line images
+layout(binding = 6) uniform sampler2D flowTex; // AI flow along the seam (fx, fy, bx, by), strip pixels
+layout(binding = 7) uniform sampler2D fishMask0; // Studio fisheye blend masks (FisheyeMask.h)
+layout(binding = 8) uniform sampler2D fishMask1;
+layout(rgba32f, binding = 4) uniform writeonly image2D gridImg0; // pass 3: Studio's 200 x 100 maps
+layout(rgba32f, binding = 5) uniform writeonly image2D gridImg1;
+layout(binding = 9) uniform sampler2D gridTex0;  // (lens 0 uv, valid, alpha)
+layout(binding = 10) uniform sampler2D gridTex1; // (lens 1 uv, valid, -)
+layout(rgba32f, binding = 6) uniform writeonly image2D bandImg; // pass 4: image fusion band (RGB 0..255, valid)
+layout(binding = 11) uniform sampler2D fusionTex0; // Studio image fusion gains (RGB), seam pano 200 x 100
+layout(binding = 12) uniform sampler2D fusionTex1;
+layout(r32f, binding = 7) uniform writeonly image2D costImg; // pass 5: lens disagreement along the seam
+layout(binding = 13) uniform sampler2D seamTex; // adaptive seam per strip row: (blend centre offset, blend width), degrees
+layout(binding = 14) uniform sampler2D stereoStrip; // registered luma pair, twice the AI strip resolution
+uniform int stripFlow;     // 1: line images read through the current flow (flow refinement pass)
+uniform int seamVis;       // debug: 1 = blend zone shown brighter
+uniform int seamAdapt;     // 1: blend centre and width from seamTex (SeamFinder.h)
+uniform int fusion;        // 1: apply the image fusion gains
+uniform int bandFlow;      // 1: fusion band read through the flowed geometry
+uniform int useGrid;       // 1: geometry and alpha interpolated from the 200 x 100 grid, as Studio
+uniform ivec2 gridSize;    // 200 x 100
+
+uniform int pass;          // 0: luma, 1: chroma, 2: seam line images, 3: grid, 4: fusion band, 5: seam cost
+uniform ivec2 outSize;     // luma size of the equirectangular output
+uniform ivec2 chromaSub;   // (2,1) for 4:2:2, (2,2) for 4:2:0
+uniform int outBits;       // 8 or 10
+uniform int nv12;          // source chroma layout
+uniform int fullRangeIn;   // source is yuvj (full range)
+
+uniform mat3 viewRot;      // output direction -> camera frame (stabilization)
+uniform mat3 lensRot[2];   // camera frame -> lens frame
+uniform vec3 lensPos[2];   // lens optical centre in camera frame (metres), relative to the rig centre
+uniform float stitchDist;  // scene distance (metres) at which both lenses are made to agree
+uniform int lensOnly;      // debug: -1 blend, 0/1 force one lens
+uniform vec4 rsQ[51];      // rolling shutter: camera orientation (x,y,z,w) at 51 instants of the
+                           // readout, relative to the frame time (sample i at fraction i/50)
+uniform float rsReadout;   // sensor readout time (s), 0 = no correction
+uniform ivec2 rsFlip;     // debug: reversed readout per lens
+uniform int rsAxis;        // 0: sensor read along image rows (v), 1: along columns (u)
+uniform vec4 lensF[2];     // fx, fy, cx, cy (source pixels)
+uniform vec4 lensK[2];     // xi, k1, k2, k3
+uniform vec2 lensP[2];     // p1, p2
+uniform vec2 lensK2[2];    // k4, k5
+uniform vec4 lensS[2];     // thin prism s1..s4
+uniform mat3 lensTilt[2];  // sensor tilt projection (identity if none)
+uniform int lensModel6[2]; // 1: Studio lens model 6 (offset_v6): r^2-dependent tangential + prism
+uniform vec4 lensE[2];     // model 6 extra terms e0..e3
+uniform vec2 lensE2[2];    // model 6 extra terms e4, e5
+uniform vec2 srcSize;      // source fisheye size in pixels
+uniform mat3 seamToCamera;
+uniform int gridInSeamFrame;
+uniform float cosMax;      // cos(theta max) for validity
+uniform float blendWidth;  // full width of the seam blend, radians (Studio: 6 deg)
+uniform float inScale;     // 10-bit planar input stored in 16-bit words
+uniform vec3 lensGain[2];  // per-lens Y,U,V gain/offset correction (Y gain, U off, V off)
+uniform int aiFlow;        // 1: warp both lenses along the seam with flowTex
+uniform float flowScale;   // debug (1)
+uniform float flowRampDeg; // width of the linear flow-weight ramp around the seam (0: the blend weight)
+uniform int lumaCubic;      // 1: Catmull-Rom luma interpolation instead of bilinear
+uniform float flowClampDeg; // the flow is read within this distance of the seam circle and held beyond
+uniform int alphaRefine;   // 1: Studio's dynamic alpha (blend weight refined with the fisheye masks)
+
+// Seam strips (Insta360 Studio "line images"): 0.7407 deg per pixel, rows along the seam from
+// longitude -200 deg (400 deg, the ends overlap), columns across it from -22.2 to +22.2 deg.
+// Seam frame = camera frame: latitude from the camera z axis, longitude 0 up, 180 down.
+const int STRIP_W = 60;
+const int STRIP_H = 540;
+const float STRIP_DEG = 400.0 / 540.0;
+const float STRIP_PHI0 = -200.0;
+const int COST_K = 4; // seam cost samples per strip pixel (SeamFinder::kScale)
+
+const float PI = 3.14159265358979;
+
+vec3 dirFromEquirect(vec2 p)
+{
+    float lon = (p.x / float(outSize.x)) * 2.0 * PI - PI;
+    float lat = PI * 0.5 - (p.y / float(outSize.y)) * PI;
+    // y points down, z forward
+    return vec3(cos(lat) * sin(lon), -sin(lat), cos(lat) * cos(lon));
+}
+
+// d: camera-frame direction. Returns normalized texture coordinates, cos(theta) in .z
+vec3 projectLens(int i, vec3 d)
+{
+    // parallax: look at the point d * stitchDist from this lens' own centre
+    vec3 P = normalize(lensRot[i] * (normalize(d) * abs(stitchDist) - sign(stitchDist) * lensPos[i]));
+    float xi = lensK[i].x;
+    float den = P.z + xi;
+    float x = P.x / den, y = P.y / den;
+    float r2 = x * x + y * y;
+    float r4 = r2 * r2;
+    float rad = 1.0 + lensK[i].y * r2 + lensK[i].z * r4 + lensK[i].w * r4 * r2
+              + lensK2[i].x * r4 * r4 + lensK2[i].y * r4 * r4 * r2;
+    float p1 = lensP[i].x, p2 = lensP[i].y;
+    float xd, yd;
+    if (lensModel6[i] == 1) {
+        // Insta360 Studio's map shader, lens model 6
+        float t1 = p1 + r2 * lensE[i].x, t2 = p2 + r2 * lensE[i].y;
+        xd = x * rad + t1 * (r2 + 2.0 * x * x) + 2.0 * t2 * x * y + lensE[i].z * r2 + lensE2[i].x * r4;
+        yd = y * rad + t2 * (r2 + 2.0 * y * y) + 2.0 * t1 * x * y + lensE[i].w * r2 + lensE2[i].y * r4;
+    } else {
+        xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+        yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+        xd += lensS[i].x * r2 + lensS[i].y * r4;
+        yd += lensS[i].z * r2 + lensS[i].w * r4;
+    }
+    vec3 tv = lensTilt[i] * vec3(xd, yd, 1.0);
+    xd = tv.x / tv.z;
+    yd = tv.y / tv.z;
+    vec2 px = vec2(lensF[i].x * xd + lensF[i].z, lensF[i].y * yd + lensF[i].w);
+    return vec3(px / srcSize, P.z);
+}
+
+// camera orientation when the sensor line at fraction f was read: slerp in the 51-sample table
+// (same scheme as Insta360 Studio's map shader)
+vec4 rsOrientation(float f)
+{
+    float s = clamp(f, 0.0, 1.0) * 50.0;
+    int k = min(int(floor(s)), 49);
+    float t = s - float(k);
+    vec4 a = rsQ[k], b = rsQ[k + 1];
+    float d = dot(a, b);
+    if (d < 0.0) { b = -b; d = -d; }
+    if (d > 0.9995) return normalize(mix(a, b, t));
+    float th = acos(d);
+    return (sin((1.0 - t) * th) * a + sin(t * th) * b) / sin(th);
+}
+
+// v expressed in the frame rotated by q (applies q^-1)
+vec3 rotateInv(vec4 q, vec3 v)
+{
+    vec3 u = -q.xyz;
+    vec3 t = 2.0 * cross(u, v);
+    return v + q.w * t + cross(u, t);
+}
+
+// with rolling shutter: the sensor line where d lands depends on the camera orientation at the
+// time it was read, which depends on that line: fixed-point iteration (Studio: up to 4 steps)
+vec3 projectLensRS(int i, vec3 dc)
+{
+    vec3 r = projectLens(i, dc);
+    if (rsReadout == 0.0) return r;
+    for (int k = 0; k < 4; ++k) {
+        float fr = rsAxis == 0 ? r.y : r.x;
+        if (rsFlip[i] == 1) fr = 1.0 - fr;
+        vec3 n = projectLens(i, rotateInv(rsOrientation(fr), dc));
+        bool done = all(lessThan(abs(n.xy - r.xy) * srcSize, vec2(0.02)));
+        r = n;
+        if (done) break;
+    }
+    return r;
+}
+
+// Catmull-Rom interpolation of a luma plane (16 taps)
+float cubicY(sampler2D t, vec2 uv)
+{
+    ivec2 sz = textureSize(t, 0);
+    vec2 p = uv * vec2(sz) - 0.5, ip = floor(p), f = p - ip;
+    vec4 wx = vec4(((-0.5 * f.x + 1.0) * f.x - 0.5) * f.x, (1.5 * f.x - 2.5) * f.x * f.x + 1.0,
+                   ((-1.5 * f.x + 2.0) * f.x + 0.5) * f.x, (0.5 * f.x - 0.5) * f.x * f.x);
+    vec4 wy = vec4(((-0.5 * f.y + 1.0) * f.y - 0.5) * f.y, (1.5 * f.y - 2.5) * f.y * f.y + 1.0,
+                   ((-1.5 * f.y + 2.0) * f.y + 0.5) * f.y, (0.5 * f.y - 0.5) * f.y * f.y);
+    float acc = 0.0;
+    for (int j = 0; j < 4; ++j)
+        for (int k = 0; k < 4; ++k)
+            acc += wx[k] * wy[j] * texelFetch(t, clamp(ivec2(ip) + ivec2(k - 1, j - 1), ivec2(0), sz - 1), 0).r;
+    return acc;
+}
+
+vec3 sampleYUV(int i, vec2 uv)
+{
+    float y, u, v;
+    if (lumaCubic == 1) {
+        y = i == 0 ? cubicY(srcY0, uv) : cubicY(srcY1, uv);
+        if (i == 0) {
+            if (nv12 == 1) { vec2 c = texture(srcU0, uv).rg; u = c.x; v = c.y; }
+            else { u = texture(srcU0, uv).r; v = texture(srcV0, uv).r; }
+        } else {
+            if (nv12 == 1) { vec2 c = texture(srcU1, uv).rg; u = c.x; v = c.y; }
+            else { u = texture(srcU1, uv).r; v = texture(srcV1, uv).r; }
+        }
+    } else if (i == 0) {
+        y = texture(srcY0, uv).r;
+        if (nv12 == 1) { vec2 c = texture(srcU0, uv).rg; u = c.x; v = c.y; }
+        else { u = texture(srcU0, uv).r; v = texture(srcV0, uv).r; }
+    } else {
+        y = texture(srcY1, uv).r;
+        if (nv12 == 1) { vec2 c = texture(srcU1, uv).rg; u = c.x; v = c.y; }
+        else { u = texture(srcU1, uv).r; v = texture(srcV1, uv).r; }
+    }
+    return vec3(y, u, v) * inScale;
+}
+
+vec3 seamDir(float phiDeg, float thetaDeg)
+{
+    float ph = radians(phiDeg), th = radians(thetaDeg);
+    vec3 inPlane = cos(ph) * vec3(0.0, -1.0, 0.0) + sin(ph) * vec3(1.0, 0.0, 0.0);
+    return seamToCamera * (cos(th) * inPlane + sin(th) * vec3(0.0, 0.0, 1.0));
+}
+
+vec2 seamCoords(vec3 d) // (phi, theta) in degrees
+{
+    d = normalize(transpose(seamToCamera) * d);
+    return vec2(degrees(atan(d.x, -d.y)), degrees(asin(clamp(d.z, -1.0, 1.0))));
+}
+
+vec2 texCoordOf(vec2 uv);
+bool validUV(vec3 r);
+
+// source YUV (as sampled, 0..1) <-> RGB 0..1 (BT.709)
+vec3 yuvToRgb(vec3 s)
+{
+    float y, cb, cr;
+    if (fullRangeIn == 1) { y = s.x; cb = s.y - 128.0 / 255.0; cr = s.z - 128.0 / 255.0; }
+    else { y = (s.x * 255.0 - 16.0) / 219.0; cb = (s.y * 255.0 - 128.0) / 224.0; cr = (s.z * 255.0 - 128.0) / 224.0; }
+    return vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
+}
+vec3 rgbToYuv(vec3 c)
+{
+    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float cb = (c.b - y) / 1.8556, cr = (c.r - y) / 1.5748;
+    if (fullRangeIn == 1) return vec3(y, cb + 128.0 / 255.0, cr + 128.0 / 255.0);
+    return vec3((y * 219.0 + 16.0) / 255.0, (cb * 224.0 + 128.0) / 255.0, (cr * 224.0 + 128.0) / 255.0);
+}
+
+// Image fusion "seam pano": rows = colatitude from lens 0's side (1.8 deg), columns = seam
+// longitude + 180 (1.8 deg). Returns (column, row) in pano pixels for a camera direction.
+vec2 seamPano(vec3 d)
+{
+    vec2 pt = seamCoords(d);
+    float side = lensRot[0][2][2] >= 0.0 ? 1.0 : -1.0;
+    return vec2((pt.x + 180.0) / 1.8, (90.0 - side * pt.y) / 1.8);
+}
+
+// Studio's fusion gain applied to a lens sample: c' = clamp((c + 1) g - 1) in RGB
+vec3 applyFusion(int lens, vec3 s, vec2 pano)
+{
+    vec2 tc = vec2(pano.x / 200.0, pano.y / 100.0);
+    vec3 gn = lens == 0 ? texture(fusionTex0, tc).rgb : texture(fusionTex1, tc).rgb;
+    vec3 c = clamp((yuvToRgb(s) + 1.0) * gn - 1.0, 0.0, 1.0);
+    return rgbToYuv(c);
+}
+
+bool validUV(vec3 r)
+{
+    return r.z > cosMax && all(greaterThanEqual(r.xy, vec2(0.0))) && all(lessThanEqual(r.xy, vec2(1.0)));
+}
+
+// pass 2: luminance (0..255) of one lens along the seam, with its validity mask
+void stripPass(ivec2 g)
+{
+    if (g.x >= STRIP_W || g.y >= 2 * STRIP_H) return;
+    int lens = g.y / STRIP_H;
+    int row = g.y - lens * STRIP_H;
+    float y = 0.0, m = 0.0;
+    const int N = 4; // supersampling over the strip pixel footprint
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            float phi = STRIP_PHI0 + (float(row) + (float(j) + 0.5) / float(N)) * STRIP_DEG;
+            float th = (float(g.x) + (float(i) + 0.5) / float(N) - 0.5 * float(STRIP_W)) * STRIP_DEG;
+            if (stripFlow == 1) {
+                // each lens moved half way towards the other by the current flow
+                vec2 tc = vec2((th / STRIP_DEG + 0.5 * float(STRIP_W)) / float(STRIP_W), (phi - STRIP_PHI0) / STRIP_DEG / float(STRIP_H));
+                vec4 f = texture(flowTex, tc) * (0.5 * STRIP_DEG);
+                if (lens == 0) { phi += f.w; th += f.z; } else { phi += f.y; th += f.x; }
+            }
+            vec3 r = projectLensRS(lens, seamDir(phi, th));
+            if (validUV(r)) { y += sampleYUV(lens, r.xy).x; m += 1.0; }
+        }
+    float lum = m > 0.0 ? 255.0 * y / m : 0.0;
+    imageStore(stripImg, g, vec4(lum, m > float(N * N) - 0.5 ? 1.0 : 0.0, 0.0, 0.0));
+}
+
+// A current-frame stereo pair in seam coordinates. The camera baseline is along z, so
+// corresponding points move mainly across the strip (theta). Keep invalid samples masked.
+void stereoStripPass(ivec2 g)
+{
+    ivec2 size = imageSize(stripImg);
+    if (any(greaterThanEqual(g, size))) return;
+    vec2 luma = vec2(0.0);
+    bvec2 valid = bvec2(true);
+    for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+            vec2 p = vec2(g) + (vec2(i, j) + 0.5) * 0.5;
+            vec3 d = seamDir(STRIP_PHI0 + p.y * (400.0 / float(size.y)),
+                             (p.x - 0.5 * float(size.x)) * (float(STRIP_W) * STRIP_DEG / float(size.x)));
+            for (int lens = 0; lens < 2; ++lens) {
+                vec3 r = projectLensRS(lens, d);
+                valid[lens] = valid[lens] && validUV(r);
+                luma[lens] += sampleYUV(lens, texCoordOf(r.xy)).x * 0.25;
+            }
+        }
+    imageStore(stripImg, g, vec4(mix(vec2(-16.0), luma, valid), 0.0, 0.0));
+}
+
+// Zero-mean normalized correlation tolerates the brightness difference between lenses.
+float stereoCost(vec2 p0, vec2 p1)
+{
+    vec2 dims = vec2(textureSize(stereoStrip, 0));
+    vec2 sum = vec2(0.0), squares = vec2(0.0);
+    float prod = 0.0;
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            vec2 d = vec2(x, y);
+            vec2 v = vec2(texture(stereoStrip, (p0 + d) / dims).r,
+                          texture(stereoStrip, (p1 + d) / dims).g);
+            if (min(v.x, v.y) < 0.0) return 2.0;
+            sum += v;
+            squares += v * v;
+            prod += v.x * v.y;
+        }
+    vec2 var = squares - sum * sum / 25.0;
+    if (min(var.x, var.y) < 0.001) return 2.0;
+    return 1.0 - clamp((prod - sum.x * sum.y / 25.0) / sqrt(var.x * var.y), -1.0, 1.0);
+}
+
+// Refine the AI disparity on each frame before blending. Move the two sampling points
+// together towards a correspondence, retaining their weighted centre in the panorama.
+void stereoFlowPass(ivec2 g)
+{
+    if (g.x >= STRIP_W || g.y >= STRIP_H) return;
+    vec2 p = vec2(g) + 0.5;
+    vec4 f = texelFetch(flowTex, g, 0);
+    float theta = (p.x - 0.5 * float(STRIP_W)) * STRIP_DEG;
+    if (abs(theta) <= flowClampDeg + STRIP_DEG && flowRampDeg > 0.0) {
+        float side = lensRot[0][2][2] >= 0.0 ? 1.0 : -1.0;
+        float w1 = clamp(0.5 + side * theta / flowRampDeg, 0.0, 1.0);
+        float w0 = 1.0 - w1;
+        vec2 factor = vec2(textureSize(stereoStrip, 0)) / vec2(STRIP_W, STRIP_H);
+        vec2 p0 = factor * (p + w0 * f.zw), p1 = factor * (p + w1 * f.xy);
+        float initial = stereoCost(p0, p1), best = initial, delta = 0.0;
+        for (int i = -12; i <= 12; ++i) {
+            float shift = float(i) * 0.25;
+            vec2 stepPx = vec2(factor.x * shift, 0.0);
+            float cost = stereoCost(p0 + w0 * stepPx, p1 - w1 * stepPx) + 0.008 * abs(shift);
+            if (cost < best) { best = cost; delta = shift; }
+        }
+        float disparity = 0.5 * (f.z - f.x) + delta;
+        float confidence = (1.0 - smoothstep(0.12, 0.38, best)) *
+                           smoothstep(0.015, 0.10, initial - best) *
+                           smoothstep(0.5, 1.0, abs(disparity));
+        f.z += confidence * delta;
+        f.x -= confidence * delta;
+    }
+    imageStore(gridImg0, g, f);
+}
+
+// fisheye mask at normalized lens coordinates, sampled like Studio's shader (m0199): x = u * W,
+// y = v * H, bilinear between clamped integer neighbours
+float maskAt(int i, vec2 uv)
+{
+    ivec2 sz = i == 0 ? textureSize(fishMask0, 0) : textureSize(fishMask1, 0);
+    float x = uv.x * float(sz.x), y = uv.y * float(sz.y);
+    float fx = fract(x), fy = fract(y);
+    int x0 = clamp(int(x), 0, sz.x - 1), y0 = clamp(int(y), 0, sz.y - 1);
+    int x1 = min(x0 + 1, sz.x - 1), y1 = min(y0 + 1, sz.y - 1);
+    float w00 = (1.0 - fx) * (1.0 - fy);
+    float a, b, c, d;
+    if (i == 0) {
+        a = texelFetch(fishMask0, ivec2(x0, y0), 0).x; b = texelFetch(fishMask0, ivec2(x1, y0), 0).x;
+        c = texelFetch(fishMask0, ivec2(x0, y1), 0).x; d = texelFetch(fishMask0, ivec2(x1, y1), 0).x;
+    } else {
+        a = texelFetch(fishMask1, ivec2(x0, y0), 0).x; b = texelFetch(fishMask1, ivec2(x1, y0), 0).x;
+        c = texelFetch(fishMask1, ivec2(x0, y1), 0).x; d = texelFetch(fishMask1, ivec2(x1, y1), 0).x;
+    }
+    return w00 * a + ((1.0 - fy) - w00) * b + ((1.0 - fx) - w00) * c + ((fx - (1.0 - fy)) + w00) * d;
+}
+
+// adaptive seam of a strip longitude: (offset of the blend centre across the seam, blend width), degrees
+vec2 seamAt(float phi)
+{
+    if (seamAdapt != 1) return vec2(0.0, degrees(blendWidth));
+    vec2 sv = texture(seamTex, vec2((phi - STRIP_PHI0) / STRIP_DEG / float(STRIP_H), 0.5)).xy;
+    return vec2(sv.x, min(sv.y, degrees(blendWidth)));
+}
+
+// Blend weight of lens 0 at a camera-frame direction, pt = seamCoords(d)
+float blendAlpha(vec3 d, vec2 pt)
+{
+    // As Insta360 Studio builds it (SeamlessBlenderImpl, alpha map): a linear ramp over
+    // +-blendWidth/2 around the seam circle, i.e. around 90 deg from the lens axis:
+    // alpha = 1 - (theta - (90 - h)) / 2h, theta = angle from the lens 0 axis.
+    // Adaptive seam: the ramp is centred sv.x degrees off the seam circle and sv.y wide.
+    float side = lensRot[0][2][2] >= 0.0 ? 1.0 : -1.0; // lens 0 looks towards +z or -z
+    vec2 sv = seamAt(pt.x);
+    float w = clamp(0.5 + side * (pt.y - sv.x) / max(sv.y, 1e-4), 0.0, 1.0);
+    if (alphaRefine == 1 && w > 0.0 && w < 1.0) {
+        // Studio's dynamic alpha (SeamlessBlenderImpl::AlphaRefine, shaders m0199/m0200):
+        // alpha' = alpha m0 / (alpha m0 + (1 - alpha) m1), m = each lens' fisheye mask at the
+        // point (static maps: no flow, no rolling shutter); unchanged if both terms vanish
+        float m0 = maskAt(0, projectLens(0, d).xy), m1 = maskAt(1, projectLens(1, d).xy);
+        float n0 = w * m0, n1 = (1.0 - w) * m1;
+        if (n0 > 0.0 || n1 > 0.0) w = n0 / (n0 + n1);
+    }
+    return w;
+}
+
+// geometry of a camera-frame direction: lens uv (normalized), validity, lens 0 blend weight
+struct Geo { vec2 a; vec2 b; bool va; bool vb; float w; };
+Geo geometry(vec3 d)
+{
+    vec3 d0 = d, d1 = d;
+    vec2 pt = seamCoords(d);
+    float side = lensRot[0][2][2] >= 0.0 ? 1.0 : -1.0; // lens 0 looks towards +z or -z
+    float elev = side * pt.y;                          // degrees towards lens 0
+    float w = blendAlpha(d, pt);
+    float wf = flowRampDeg > 0.0 ? clamp(0.5 + elev / flowRampDeg, 0.0, 1.0) : w;
+    if (aiFlow == 1 && wf > 0.0 && wf < 1.0) {
+        // Studio (setAIFlowMap): each lens is read at c + (1 - alpha_lens) * flow towards that
+        // lens, c = strip coordinates of the point, flow sampled bilinearly at c:
+        // lens 0 with flow_b (I0(c + b) = I1(c)), lens 1 with flow_f (I1(c + f) = I0(c)).
+        vec2 tc = vec2((clamp(pt.y, -flowClampDeg, flowClampDeg) / STRIP_DEG + 0.5 * float(STRIP_W)) / float(STRIP_W),
+                       (pt.x - STRIP_PHI0) / STRIP_DEG / float(STRIP_H));
+        vec4 f = texture(flowTex, tc) * (STRIP_DEG * flowScale); // strip pixels -> degrees
+        float w0 = 1.0 - wf, w1 = wf;
+        d0 = seamDir(pt.x + f.w * w0, pt.y + f.z * w0);
+        d1 = seamDir(pt.x + f.y * w1, pt.y + f.x * w1);
+    }
+    vec3 a = projectLensRS(0, d0);
+    vec3 b = projectLensRS(1, d1);
+    bool va = a.z > cosMax && all(greaterThanEqual(a.xy, vec2(0.0))) && all(lessThanEqual(a.xy, vec2(1.0)));
+    bool vb = b.z > cosMax && all(greaterThanEqual(b.xy, vec2(0.0))) && all(lessThanEqual(b.xy, vec2(1.0)));
+    if (!va) w = 0.0;
+    if (!vb) w = va ? 1.0 : w;
+    Geo g;
+    g.a = a.xy; g.b = b.xy; g.va = va; g.vb = vb; g.w = w;
+    return g;
+}
+
+// pass 5: disagreement of the two lenses as rendered (flow and rolling shutter included) on the
+// seam strip, COST_K times finer than the line images; < 0 where a lens does not see the point
+void costPass(ivec2 g)
+{
+    if (g.x >= STRIP_W * COST_K || g.y >= STRIP_H * COST_K) return;
+    float acc = 0.0;
+    bool ok = true;
+    const int N = 2;
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            float phi = STRIP_PHI0 + (float(g.y) + (float(j) + 0.5) / float(N)) / float(COST_K) * STRIP_DEG;
+            float th = ((float(g.x) + (float(i) + 0.5) / float(N)) / float(COST_K) - 0.5 * float(STRIP_W)) * STRIP_DEG;
+            Geo q = geometry(seamDir(phi, th));
+            if (!q.va || !q.vb) { ok = false; continue; }
+            vec3 s0 = sampleYUV(0, texCoordOf(q.a)), s1 = sampleYUV(1, texCoordOf(q.b));
+            vec3 df = abs(s0 - s1);
+            acc += 255.0 * (df.x + 0.5 * (df.y + df.z));
+        }
+    imageStore(costImg, g, vec4(ok ? acc / float(N * N) : -1.0, 0.0, 0.0, 0.0));
+}
+
+// pass 4: colour of one lens over the fusion band (pano rows 48..51), averaged over the pixel
+void bandPass(ivec2 g)
+{
+    if (g.x >= 200 || g.y >= 8) return;
+    int lens = g.y / 4, br = g.y - lens * 4;
+    float side = lensRot[0][2][2] >= 0.0 ? 1.0 : -1.0;
+    vec3 acc = vec3(0.0);
+    float m = 0.0;
+    const int N = 4;
+    for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i) {
+            float phi = (float(g.x) + (float(i) + 0.5) / float(N)) * 1.8 - 180.0;
+            float colat = (float(48 + br) + (float(j) + 0.5) / float(N)) * 1.8;
+            vec3 dd = seamDir(phi, side * (90.0 - colat));
+            vec3 r;
+            if (bandFlow == 1) { Geo q = geometry(dd); r = lens == 0 ? vec3(q.a, q.va ? 1.0 : 0.0) : vec3(q.b, q.vb ? 1.0 : 0.0); }
+            else { r = projectLensRS(lens, dd); r.z = validUV(r) ? 1.0 : 0.0; }
+            if (r.z > 0.5) { acc += clamp(yuvToRgb(sampleYUV(lens, texCoordOf(r.xy))), 0.0, 1.0); m += 1.0; }
+        }
+    imageStore(bandImg, g, vec4(m > 0.0 ? 255.0 * acc / m : vec3(0.0), m > float(N * N) - 0.5 ? 1.0 : 0.0));
+}
+
+// Studio's render shader (m0173): texture coordinate of a map value (pixel / size)
+vec2 texCoordOf(vec2 uv)
+{
+    return (clamp(uv * srcSize, vec2(0.0), srcSize - 1.0) + 0.5) / srcSize;
+}
+
+// Studio's fast atan2 / acos (m0173)
+float studioAtan2(float yv, float xv) // = atan(yv, xv) with Studio's polynomial
+{
+    float ax = abs(xv), ay = abs(yv);
+    float t = min(ax, ay) / max(ax, ay);
+    float t2 = t * t;
+    float r = (((((t2 * (t2 * (((((-0.01348046958446502685546875) * t2) * t2) * t2) + ((0.0574773140251636505126953125 * t2) * t2)))) - (((0.121239073574542999267578125 * t2) * t2) * t2)) + ((0.19563592970371246337890625 * t2) * t2)) - (0.3329946100711822509765625 * t2)) + 0.999995648860931396484375) * t;
+    if (ay > ax) r = 1.57079637050628662109375 - r;
+    if (xv < 0.0) r = 3.1415927410125732421875 - r;
+    if (yv < 0.0) r = -r;
+    return r;
+}
+float studioAcos(float x)
+{
+    x = clamp(x, -1.0, 1.0);
+    float neg = float(x < 0.0), a = abs(x), sq = sqrt(1.0 - a);
+    float r = ((sq * (a * ((((-0.0187292993068695068359375) * a) * a) + (0.074261002242565155029296875 * a)))) - ((0.212114393711090087890625 * a) * sq)) + (1.570728778839111328125 * sq);
+    return (neg * (3.1415927410125732421875 - r)) + ((1.0 - neg) * r);
+}
+
+// The SDK line image is a cylindrical belt, 60 columns across and 400 degrees long.
+// Sample each lens even when it lies outside the correspondence mask.
+uniform vec2 cylinderOrigin;
+uniform int cylinderPhoto;
+uniform int cylinderAperture;
+uniform int cylinderSamples;
+
+float bodyAperture(int lens, vec3 ray, vec3 uv)
+{
+    // At the base of each unprotected X5 lens the camera body cuts into
+    // the field of view. The neural correspondence mask uses this aperture.
+    if (rsReadout != 0.0) {
+        float row = rsAxis == 0 ? uv.y : uv.x;
+        ray = rotateInv(rsOrientation(rsFlip[lens] == 1 ? 1.0-row : row), ray);
+    }
+    vec3 cam = normalize(lensRot[lens] * ray);
+    float phi = degrees(abs(atan(cam.x,cam.y)));
+    const float knots[7] = float[7](0.,8.,15.,24.,36.,49.,60.);
+    const float first[7] = float[7](92.81,92.54,93.29,95.20,97.67,100.53,102.96);
+    const float second[7] = float[7](92.32,92.13,93.37,95.86,98.40,100.59,102.45);
+    float limit = lens == 1 ? first[6] : second[6];
+    for (int i=1;i<7;++i) {
+        if (phi < knots[i]) {
+            float t=(phi-knots[i-1])/(knots[i]-knots[i-1]);
+            limit = lens == 1 ? mix(first[i-1],first[i],t) : mix(second[i-1],second[i],t);
+            break;
+        }
+    }
+    return clamp((limit-degrees(acos(clamp(uv.z,-1.,1.))))/.34+.5,0.,1.);
+}
+
+void cylinderPass(ivec2 g)
+{
+    if (g.x >= 60 || g.y >= 1080) return;
+    vec4 result = vec4(0.0);
+    int samples = clamp(cylinderSamples,1,3);
+    float weight = 1. / float(samples*samples);
+    for (int j = 0; j < samples; ++j) for (int i = 0; i < samples; ++i) {
+        vec2 p = vec2(g) + (vec2(i,j) + .5)/float(samples) + cylinderOrigin;
+        float theta = degrees(atan((p.x-30.0)/154.5553637));
+        float phi = 110.0 - (p.y-.5)*(400.0/1079.0);
+        vec3 ray = seamDir(phi,theta);
+        for (int c = 0; c < 2; ++c) {
+            int lens=1-c;
+            vec3 uv=projectLensRS(lens,ray);
+            vec3 yuv=sampleYUV(lens,texCoordOf(uv.xy));
+            float y=yuv.x;
+            if (cylinderPhoto != 0) {
+                vec3 rgb=clamp(yuvToRgb(yuv),0.0,1.0);
+                y=dot(rgb,cylinderPhoto == 1 ? vec3(.299,.587,.114) : vec3(.2126,.7152,.0722));
+            }
+            bool sensor = all(greaterThanEqual(uv.xy,vec2(0.0))) && all(lessThanEqual(uv.xy,vec2(1.0)));
+            result[c] += sensor ? y*weight : 0.;
+            float support = cylinderAperture == 1 ? (sensor ? bodyAperture(lens,ray,uv) : 0.) : float(validUV(uv));
+            result[c+2] += support*weight;
+        }
+    }
+    imageStore(gridImg0,g,result);
+}
+
+// pass 3: one node of Studio's 200 x 100 maps (u = j / W, v = i / (H - 1), camera frame)
+void gridPass(ivec2 g)
+{
+    if (g.x >= gridSize.x || g.y >= gridSize.y) return;
+    float lon = float(g.x) / float(gridSize.x) * 2.0 * PI - PI;
+    float colat = float(g.y) / float(gridSize.y - 1) * PI;
+    vec3 d = vec3(sin(colat) * sin(lon), -cos(colat), sin(colat) * cos(lon));
+    Geo q = geometry(gridInSeamFrame == 1 ? seamToCamera * d : d);
+    imageStore(gridImg0, g, vec4(q.va ? q.a : vec2(-1.0), q.va ? 1.0 : 0.0, q.w));
+    imageStore(gridImg1, g, vec4(q.vb ? q.b : vec2(-1.0), q.vb ? 1.0 : 0.0, 0.0));
+}
+
+// Studio's lookup (m0173): bilinear over the 4 nodes, wrapping in longitude, invalid nodes skipped
+Geo gridGeometry(vec3 d)
+{
+    if (gridInSeamFrame == 1) d = transpose(seamToCamera) * d;
+    // Studio's sphere frame: x and y opposite to ours
+    float u = (studioAtan2(d.x, d.z) + 3.1415927410125732421875) * 0.15915493667125701904296875;
+    float v = studioAcos(-d.y) * 0.3183098733425140380859375;
+    vec2 m = vec2(u * float(gridSize.x), v * float(gridSize.y - 1));
+    vec2 t = (m + 0.5) / vec2(gridSize);
+    float W = float(gridSize.x);
+    float x = t.x * W - 0.5;
+    if (x < 0.0) x = mod(x, W) + W; else if (x >= W) x = mod(x, W);
+    float y = clamp(t.y * float(gridSize.y) - 0.5, 0.0, float(gridSize.y - 1));
+    int x0 = int(x), y0 = int(y), x1 = x0 + 1;
+    if (x1 >= gridSize.x) x1 -= gridSize.x;
+    x0 = clamp(x0, 0, gridSize.x - 1); x1 = clamp(x1, 0, gridSize.x - 1);
+    int y1 = clamp(y0 + 1, 0, gridSize.y - 1); y0 = clamp(y0, 0, gridSize.y - 1);
+    float fx = x - float(x0), fy = y - float(y0);
+    vec4 wts = vec4((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
+    vec4 n0[4] = vec4[4](texelFetch(gridTex0, ivec2(x0, y0), 0), texelFetch(gridTex0, ivec2(x1, y0), 0),
+                         texelFetch(gridTex0, ivec2(x0, y1), 0), texelFetch(gridTex0, ivec2(x1, y1), 0));
+    vec4 n1[4] = vec4[4](texelFetch(gridTex1, ivec2(x0, y0), 0), texelFetch(gridTex1, ivec2(x1, y0), 0),
+                         texelFetch(gridTex1, ivec2(x0, y1), 0), texelFetch(gridTex1, ivec2(x1, y1), 0));
+    Geo g;
+    vec2 a = vec2(0.0), b = vec2(0.0);
+    float sa = 0.0, sb = 0.0, w = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        float ka = n0[k].z > 0.5 ? wts[k] : 0.0, kb = n1[k].z > 0.5 ? wts[k] : 0.0;
+        a += n0[k].xy * ka; sa += ka;
+        b += n1[k].xy * kb; sb += kb;
+        w += n0[k].w * wts[k]; // alpha map: plain bilinear (hardware sampler)
+    }
+    g.va = sa > 0.0; g.vb = sb > 0.0;
+    g.a = g.va ? a / sa : vec2(0.0);
+    g.b = g.vb ? b / sb : vec2(0.0);
+    g.w = w;
+    return g;
+}
+
+// stitched sample in source YUV range, all components in [0,1]
+vec3 stitched(vec2 p)
+{
+    vec3 d = viewRot * dirFromEquirect(p);
+    Geo q = useGrid == 1 ? gridGeometry(d) : geometry(d);
+    vec2 a = texCoordOf(q.a), b = texCoordOf(q.b);
+    float w = q.w;
+    if (useGrid == 1 && seamAdapt == 1) {
+        // displaced seam: narrower than the grid can carry, blend weight evaluated per pixel
+        vec2 pt = seamCoords(d);
+        vec2 sv = seamAt(pt.x);
+        float k = max(smoothstep(0.2, 0.6, abs(sv.x)), smoothstep(0.2, 0.8, degrees(blendWidth) - sv.y));
+        if (k > 0.0) w = mix(w, blendAlpha(d, pt), k);
+    }
+    if (!q.va) w = 0.0;
+    if (!q.vb) w = q.va ? 1.0 : w;
+    if (lensOnly == 0) w = 1.0;
+    if (lensOnly == 1) w = 0.0;
+    vec3 c = vec3(0.0);
+    vec2 pano = fusion == 1 ? seamPano(d) : vec2(0.0);
+    if (w > 0.0) {
+        vec3 s = sampleYUV(0, a);
+        if (fusion == 1) s = applyFusion(0, s, pano);
+        s = vec3(s.x * lensGain[0].x, s.y + lensGain[0].y, s.z + lensGain[0].z);
+        c += w * s;
+    }
+    if (w < 1.0) {
+        vec3 s = sampleYUV(1, b);
+        if (fusion == 1) s = applyFusion(1, s, pano);
+        s = vec3(s.x * lensGain[1].x, s.y + lensGain[1].y, s.z + lensGain[1].z);
+        c += (1.0 - w) * s;
+    }
+    if (seamVis == 1 && w > 0.0 && w < 1.0) c.z += 0.12; // debug
+    return c;
+}
+
+void main()
+{
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (pass == 2) { stripPass(g); return; }
+    if (pass == 3) { gridPass(g); return; }
+    if (pass == 4) { bandPass(g); return; }
+    if (pass == 5) { costPass(g); return; }
+    if (pass == 6) { stereoStripPass(g); return; }
+    if (pass == 7) { stereoFlowPass(g); return; }
+    if (pass == 8) { cylinderPass(g); return; }
+    float scale = float(1 << (outBits - 8));
+    if (pass == 0) {
+        if (g.x >= outSize.x || g.y >= outSize.y) return;
+        float y = stitched(vec2(g) + 0.5).x;
+        if (fullRangeIn == 1) y = 16.0 + 219.0 * y; else y = y * 255.0;
+        imageStore(outY, g, uvec4(uint(clamp(y * scale + 0.5, 0.0, 255.0 * scale)), 0u, 0u, 0u));
+    } else {
+        ivec2 cs = (outSize + chromaSub - 1) / chromaSub;
+        if (g.x >= cs.x || g.y >= cs.y) return;
+        vec2 uv = vec2(0.0);
+        for (int j = 0; j < chromaSub.y; ++j)
+            for (int i = 0; i < chromaSub.x; ++i)
+                uv += stitched(vec2(g * chromaSub + ivec2(i, j)) + 0.5).yz;
+        uv /= float(chromaSub.x * chromaSub.y);
+        // full range: neutral chroma is code 128, not 127.5
+        if (fullRangeIn == 1) uv = 128.0 + 224.0 * (uv - 128.0 / 255.0);
+        else uv = uv * 255.0;
+        uvec2 q = uvec2(clamp(uv * scale + 0.5, vec2(0.0), vec2(255.0 * scale)));
+        imageStore(outU, g, uvec4(q.x, 0u, 0u, 0u));
+        imageStore(outV, g, uvec4(q.y, 0u, 0u, 0u));
+    }
+}
