@@ -56,3 +56,7 @@ Pensez à exporter vos extraits avant de fermer l’application. La timeline est
 | Réduire une image dédoublée à la jonction des objectifs | Si un visage ou un objet très proche traverse la jonction, essayez **Sujets proches (flot IA affiné)** et vérifiez le passage dans l’aperçu. |
 
 Le bouton **Rétablir les réglages du test** remet la stabilisation et l’assemblage à leurs valeurs de référence. Pour automatiser des exports, consulter les options de compilation ou retrouver les comparaisons avec Insta360 Studio, voir la [référence technique en anglais](TECHNIQUE.md).
+
+## Licence
+
+insv360 est distribué sous [licence MIT](LICENSE). La bibliothèque [MNN](https://github.com/alibaba/MNN) fournie dans `third_party/MNN` est sous licence Apache 2.0.

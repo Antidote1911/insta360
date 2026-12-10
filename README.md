@@ -57,3 +57,7 @@ Export your clips before closing the application. The timeline is cleared when y
 | Reduce a double image where the two views meet | If a nearby face or object crosses the seam, try **Close subjects (refined AI flow)** and check the result in the preview. |
 
 **Restore reference settings** restores the reference stabilization and stitching settings. For command-line exports, run `./build/insv360 --help`. Build options, command-line examples, and comparisons with Insta360 Studio are in the [technical reference](TECHNIQUE.md).
+
+## License
+
+insv360 is released under the [MIT License](LICENSE). The bundled [MNN](https://github.com/alibaba/MNN) library in `third_party/MNN` is under the Apache 2.0 License.
