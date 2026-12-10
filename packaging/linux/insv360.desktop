@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=insv360
+Comment=Stitch Insta360 X5 recordings into 360° video
+Exec=insv360 %F
+Icon=insv360
+Terminal=false
+Categories=AudioVideo;Video;
+MimeType=video/mp4;

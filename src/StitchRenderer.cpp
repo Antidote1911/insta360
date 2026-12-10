@@ -28,11 +28,15 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 // Frames decoded by NVDEC can stay on the GPU: they are copied from CUDA memory straight into
 // the OpenGL textures (CUDA / OpenGL interop), without the round trip through system memory.
-// The few CUDA driver functions needed are loaded from libcuda.so.1 (stable C interface), so
+// The few CUDA driver functions needed are loaded from libcuda.so.1 / nvcuda.dll (stable C interface), so
 // that no CUDA or ffnvcodec header is needed to build.
 namespace cuda {
 using DevPtr = unsigned long long;
@@ -60,9 +64,16 @@ const Api &api()
 {
     static const Api loaded = [] {
         Api a;
+#ifdef _WIN32
+        HMODULE lib = LoadLibraryA("nvcuda.dll");
+        if (!lib) return a;
+        auto sym = [&](const char *name) { return reinterpret_cast<void *>(GetProcAddress(lib, name)); };
+#else
         void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
         if (!lib) return a;
-        auto get = [&](auto &fn, const char *name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name)); return fn != nullptr; };
+        auto sym = [&](const char *name) { return dlsym(lib, name); };
+#endif
+        auto get = [&](auto &fn, const char *name) { fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(sym(name)); return fn != nullptr; };
         a.ok = get(a.push, "cuCtxPushCurrent_v2") & get(a.pop, "cuCtxPopCurrent_v2")
              & get(a.registerImage, "cuGraphicsGLRegisterImage") & get(a.unregister, "cuGraphicsUnregisterResource")
              & get(a.map, "cuGraphicsMapResources") & get(a.unmap, "cuGraphicsUnmapResources")

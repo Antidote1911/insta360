@@ -37,6 +37,9 @@ target_link_libraries(insv360 PRIVATE
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::OpenGL Qt6::Multimedia
   PkgConfig::FFMPEG ${CMAKE_DL_LIBS})
 target_compile_definitions(insv360 PRIVATE INSV360_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+if(WIN32)
+  target_compile_definitions(insv360 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 
 # MNN (https://github.com/alibaba/MNN, Apache 2.0): runs the AI optical flow of the dynamic
 # stitching. A CPU-only copy of MNN 3.6.2 is in third_party/MNN and built with insv360

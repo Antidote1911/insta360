@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  QT_VERSION: '6.8.3'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config file \
+            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
+            libgl-dev libegl-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 \
+            libpulse-dev
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          modules: qtmultimedia
+          cache: true
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build --parallel
+          DESTDIR="$PWD/AppDir" cmake --install build
+
+      - name: Package AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          QMAKE: ${{ env.QT_ROOT_DIR }}/bin/qmake
+          LDAI_OUTPUT: insv360-${{ github.ref_name }}-linux-x86_64.AppImage
+        run: |
+          base=https://github.com/linuxdeploy
+          wget -q $base/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          wget -q $base/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy*.AppImage
+          export LD_LIBRARY_PATH="$QT_ROOT_DIR/lib:${LD_LIBRARY_PATH:-}"
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir \
+            --desktop-file packaging/linux/insv360.desktop \
+            --icon-file packaging/linux/insv360.svg \
+            --plugin qt --output appimage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: insv360-*.AppImage
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p cmake:p ninja:p pkgconf:p
+            qt6-base:p qt6-multimedia:p qt6-tools:p qt6-translations:p
+            ffmpeg:p
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Package
+        run: |
+          dist=insv360-${{ github.ref_name }}-windows-x86_64
+          mkdir -p "$dist/models"
+          cp build/insv360.exe "$dist/"
+          cp models/aiflow_v4.mnn "$dist/models/"
+          cp README.md README.fr.md "$dist/"
+          deployqt=$(command -v windeployqt6 || command -v windeployqt || echo /ucrt64/share/qt6/bin/windeployqt.exe)
+          "$deployqt" --release --no-compiler-runtime "$dist/insv360.exe"
+          # MinGW DLLs needed by the executable, FFmpeg and the Qt plugins
+          for pass in 1 2 3 4 5; do
+            find "$dist" -name '*.exe' -o -name '*.dll' | xargs ldd 2>/dev/null \
+              | awk '$3 ~ /^\/ucrt64\/bin\// {print $3}' | sort -u \
+              | while read -r dll; do [ -f "$dist/$(basename "$dll")" ] || cp "$dll" "$dist/"; done
+          done
+          7z a -tzip "$dist.zip" "$dist" >/dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: insv360-*-windows-x86_64.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            insv360-*.AppImage
+            insv360-*.zip
